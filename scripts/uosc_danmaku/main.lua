@@ -15,23 +15,33 @@ require("modules/utils")
 require("modules/parse")
 require("modules/guess")
 require('modules/render')
+require('modules/blacklist')
 require('modules/menu')
 require("modules/update")
 
 require("apis/dandanplay")
 require('apis/extra')
 
+require("sites/bilibili")
+require("sites/bahamut")
+require("sites/iqiyi")
+require("sites/mgtv")
+require("sites/tencentvideo")
+require("sites/youku")
+
 DANMAKU_PATH = os.getenv("TEMP") or "/tmp/"
 HISTORY_PATH = mp.command_native({"expand-path", options.history_path})
 PID = utils.getpid()
 DANMAKU = {sources = {}, count = 1}
-ENABLED, COMMENTS, DELAY = false, nil, 0
+ENABLED, FALLBACK_TRIGGER, COMMENTS, DELAY = false, false, nil, 0
 DELAY_PROPERTY = string.format("user-data/%s/danmaku-delay", mp.get_script_name())
 mp.set_property_native(DELAY_PROPERTY, 0)
 HAS_DANMAKU = string.format("user-data/%s/has-danmaku", mp.get_script_name())
 mp.set_property_bool(HAS_DANMAKU, false)
 DANMAKU_SWITCH_ON = string.format("user-data/%s/danmaku-switch-on", mp.get_script_name())
 mp.set_property_bool(DANMAKU_SWITCH_ON, false)
+DANMAKU_COUNT = string.format("user-data/%s/danmaku-count", mp.get_script_name())
+mp.set_property_native(DANMAKU_COUNT, 0)
 KEY = table_to_zero_indexed({
     0x00,0x01,0x02,0x03,0x04,
     0x05,0x06,0x07,0x08,0x09,
@@ -99,6 +109,11 @@ function set_danmaku_button()
 end
 
 function show_loaded(init)
+    if not COMMENTS then
+        show_message("comments无数据", 3)
+        msg.error("comments无数据")
+        return
+    end
     if DANMAKU.anime and DANMAKU.episode then
         show_message("匹配内容：" .. DANMAKU.anime .. "-" .. DANMAKU.episode .. "\\N弹幕加载成功，共计" .. #COMMENTS .. "条弹幕", 3)
         if init then
@@ -107,51 +122,7 @@ function show_loaded(init)
     else
         show_message("弹幕加载成功，共计" .. #COMMENTS .. "条弹幕", 3)
     end
-end
-
-local function get_cid()
-    local cid, danmaku_id = nil, nil
-    local tracks = mp.get_property_native("track-list")
-    for _, track in ipairs(tracks) do
-        if track["lang"] == "danmaku" then
-            cid = track["external-filename"]:match("/(%d-)%.xml$")
-            danmaku_id = track["id"]
-            break
-        end
-    end
-    return cid, danmaku_id
-end
-
-local function extract_between_colons(input_string)
-    local start_index = 0
-    local end_index = 0
-    local count = 0
-    for i = 1, #input_string do
-        if input_string:sub(i, i) == ":" then
-            count = count + 1
-            if count == 2 then
-                start_index = i
-            elseif count == 3 then
-                end_index = i
-                break
-            end
-        end
-    end
-    if start_index > 0 and end_index > 0 then
-        return input_string:sub(start_index + 1, end_index - 1)
-    else
-        return nil
-    end
-end
-
-local function get_type_from_position(position)
-    if position == 0 then
-        return 1
-    end
-    if position == 1 then
-        return 4
-    end
-    return 5
+    mp.set_property_native(DANMAKU_COUNT, #COMMENTS)
 end
 
 -- 获取指定时间的延迟
@@ -289,10 +260,12 @@ local function set_danmaku_delay(dly, time, specific_source)
         end
     end
 
-    if dly == 0 then
-        DELAY = 0
-    else
-        DELAY = DELAY + dly
+    if not specific_source then
+        if dly == 0 then
+            DELAY = 0
+        else
+            DELAY = DELAY + dly
+        end
     end
 
     if ENABLED and COMMENTS ~= nil then
@@ -312,8 +285,14 @@ local function set_danmaku_delay(dly, time, specific_source)
         rebuild_convert_timer = nil
     end)
 
-    show_message('设置弹幕延迟: ' .. string.format("%.1f", DELAY + 1e-10) .. ' s')
-    mp.set_property_native(DELAY_PROPERTY, DELAY)
+    if specific_source then
+        local source = DANMAKU.sources[specific_source]
+        local source_delay = get_delay_for_time(source and source.delay_segments, time or 0)
+        show_message('设置弹幕源延迟: ' .. string.format("%.1f", source_delay + 1e-10) .. ' s')
+    else
+        show_message('设置弹幕延迟: ' .. string.format("%.1f", DELAY + 1e-10) .. ' s')
+        mp.set_property_native(DELAY_PROPERTY, DELAY)
+    end
 end
 
 local function clear_source()
@@ -482,11 +461,13 @@ function read_danmaku_source_record(path)
                 delay_segments = nil
             end
 
+            local existing = DANMAKU.sources[source]
             DANMAKU.sources[source] = {
                 from = from,
                 blocked = blocked,
                 delay_segments = delay_segments,
                 from_history = true,
+                data = existing and existing.data,
             }
         end
     else
@@ -511,14 +492,17 @@ function read_danmaku_source_record(path)
                 }
             end
 
+            local existing = DANMAKU.sources[source]
             DANMAKU.sources[source] = {
                 from = from or "user_custom",
                 blocked = blocked,
                 delay_segments = delay_segments,
                 from_history = true,
+                data = existing and existing.data,
             }
 
             upgraded_sources[source] = shallow_copy(DANMAKU.sources[source])
+            upgraded_sources[source].data = nil
         end
 
         if next(upgraded_sources) then
@@ -528,14 +512,64 @@ function read_danmaku_source_record(path)
     end
 end
 
+local function get_save_danmaku_output(path, filename)
+    if not path or not filename then return nil end
+
+    local custom_dir = options.save_danmaku_path ~= "" and
+        mp.command_native({"expand-path", options.save_danmaku_path}) or nil
+    local is_url = is_protocol(path)
+    local mode = options.save_danmaku_path_mode
+    local dir = nil
+
+    if mode ~= "url" and mode ~= "all" then
+        mode = "local"
+    end
+
+    if custom_dir and (mode == "all" or (mode == "url" and is_url) or (mode == "local" and not is_url)) then
+        local output_name = sanitize_filename(filename)
+        if not is_url then
+            dir = get_parent_directory(path)
+            local _, parent_name = dir and utils.split_path(dir:sub(1, -2))
+            if parent_name and parent_name ~= "" then
+                output_name = sanitize_filename(parent_name .. "_" .. filename)
+            end
+        end
+        return utils.join_path(custom_dir, output_name .. ".xml")
+    end
+
+    if is_url then
+        return nil
+    end
+
+    dir = get_parent_directory(path)
+    if not dir then
+        return nil
+    end
+    return utils.join_path(dir, filename .. ".xml")
+end
+
+local function has_savable_danmaku()
+    if not DANMAKU or not DANMAKU.sources then
+        return false
+    end
+    for _, source in pairs(DANMAKU.sources) do
+        if not source.blocked and source.data and #source.data > 0 then
+            return true
+        end
+    end
+    return false
+end
+
 -- 视频播放时保存弹幕
 function save_danmaku(not_forced)
+    if not_forced and not has_savable_danmaku() then
+        msg.verbose("弹幕内容为空，跳过自动保存")
+        return
+    end
     local path = mp.get_property("path")
-    local dir = get_parent_directory(path) or ""
-    local filename = mp.get_property('filename/no-ext')
-    local danmaku_out = utils.join_path(dir, filename .. ".xml")
-    -- 排除网络播放场景
-    if not path or is_protocol(path) or (not file_exists(danmaku_out)
+    local filename = is_protocol(path) and mp.get_property("media-title") or mp.get_property('filename/no-ext')
+    local danmaku_out = get_save_danmaku_output(path, filename)
+    if not danmaku_out or (not file_exists(danmaku_out)
     and not is_writable(danmaku_out)) then
         show_message("此弹幕文件不支持保存至本地")
         msg.warn("此弹幕文件不支持保存至本地")
@@ -555,174 +589,6 @@ function load_danmaku(from_menu, no_osd)
     if not ENABLED then return end
     convert_danmaku_to_ass_events()
     render_danmaku(from_menu, no_osd)
-end
-
--- 为 bilibli 网站的视频播放加载弹幕
-function load_danmaku_for_bilibili(path)
-    local cid, danmaku_id = get_cid()
-    if danmaku_id ~= nil then
-        mp.commandv('sub-remove', danmaku_id)
-    end
-
-    if cid == nil then
-        cid = mp.get_opt('cid')
-        if not cid then
-            local patterns = {
-                "bilivideo%.c[nom]+.*/resource/(%d+)%D+.*",
-                "bilivideo%.c[nom]+.*/(%d+)-%d+-%d+%..*%?",
-            }
-            local urls = {
-                path,
-                mp.get_property("stream-open-filename", ''),
-            }
-
-            for _, pattern in ipairs(patterns) do
-                for _, url in ipairs(urls) do
-                    if url:find(pattern) then
-                        cid = url:match(pattern)
-                        break
-                    end
-                end
-            end
-        end
-    end
-    if cid == nil and path:match("/video/BV.-") then
-        if path:match("video/BV.-/.*") then
-            path = path:gsub("/[^/]+$", "")
-        end
-        add_danmaku_source_online(path, true)
-        return
-    end
-    if cid ~= nil then
-        local url = "https://comment.bilibili.com/" .. cid .. ".xml"
-        local temp_file = "danmaku-" .. PID .. DANMAKU.count .. ".xml"
-        local danmaku_xml = utils.join_path(DANMAKU_PATH, temp_file)
-        DANMAKU.count = DANMAKU.count + 1
-        local arg = {
-            "curl",
-            "-L",
-            "-s",
-            "--compressed",
-            "--user-agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0",
-            "--output",
-            danmaku_xml,
-            url,
-        }
-
-        if options.cookie_file and options.cookie_file ~= "" then
-            table.insert(arg, '-b')
-            table.insert(arg, mp.command_native({"expand-path", options.cookie_file}))
-        end
-
-        call_cmd_async(arg, function(error)
-            if error then
-                show_message("HTTP 请求失败，打开控制台查看详情", 5)
-                msg.error(error)
-                return
-            end
-            if file_exists(danmaku_xml) then
-                save_danmaku_downloaded(path, danmaku_xml)
-                load_danmaku(true)
-            end
-        end)
-    end
-end
-
--- 为 bahamut 网站的视频播放加载弹幕
-function load_danmaku_for_bahamut(path)
-    local path = path:gsub('%%(%x%x)', hex_to_char)
-    local sn = extract_between_colons(path)
-    if sn == nil then
-        return
-    end
-    local url = "https://ani.gamer.com.tw/ajax/danmuGet.php"
-    local temp_file = "bahamut-" .. PID .. ".json"
-    local danmaku_json = utils.join_path(DANMAKU_PATH, temp_file)
-    local arg = {
-        "curl",
-        "-X",
-        "POST",
-        "-d",
-        "sn=" .. sn,
-        "-L",
-        "-s",
-        "--user-agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.83 Safari/537.36",
-        "--header",
-        "Origin: https://ani.gamer.com.tw",
-        "--header",
-        "Content-Type: application/x-www-form-urlencoded;charset=utf-8",
-        "--header",
-        "Accept: application/json",
-        "--header",
-        "Authority: ani.gamer.com.tw",
-        "--output",
-        danmaku_json,
-        url,
-    }
-
-    if options.proxy ~= "" then
-        table.insert(arg, '-x')
-        table.insert(arg, options.proxy)
-    end
-
-    if options.cookie_file and options.cookie_file ~= "" then
-        table.insert(arg, '-b')
-        table.insert(arg, mp.command_native({"expand-path", options.cookie_file}))
-    end
-
-    call_cmd_async(arg, function(error)
-        if error then
-            show_message("HTTP 请求失败，打开控制台查看详情", 5)
-            msg.error(error)
-            return
-        end
-        if not file_exists(danmaku_json) then
-            url = "https://ani.gamer.com.tw/animeVideo.php?sn=" .. sn
-            ENABLED = true
-            add_danmaku_source_online(url, true)
-            return
-        end
-
-        local comments_json = read_file(danmaku_json)
-        os.remove(danmaku_json)
-        local comments = utils.parse_json(comments_json)
-        if not comments then
-            return
-        end
-
-        local output_table = {}
-        for _, comment in ipairs(comments) do
-            local color = hex_to_int_color(comment["color"])
-            local mode = get_type_from_position(comment["position"])
-            local time = tonumber(comment["time"]) / 10
-            local c_param = string.format("%s,%s,%s,25,,,", time, color, mode)
-            table.insert(output_table, {
-                c = c_param,
-                m = comment["text"]
-            })
-        end
-
-        local final_json_str = utils.format_json(output_table)
-
-        temp_file = "danmaku-" .. PID .. DANMAKU.count .. ".json"
-        local json_filename = utils.join_path(DANMAKU_PATH, temp_file)
-        DANMAKU.count = DANMAKU.count + 1
-
-        local json_file = io.open(json_filename, "w")
-        if json_file then
-            json_file:write(final_json_str)
-            json_file:close()
-        end
-
-        if file_exists(json_filename) then
-            save_danmaku_downloaded(
-                "https://ani.gamer.com.tw/animeVideo.php?sn=" .. sn,
-                json_filename)
-            load_danmaku(true)
-        end
-    end)
 end
 
 function load_danmaku_for_url(path)
@@ -814,6 +680,7 @@ end
 
 function init(path)
     if not path then return end
+    read_danmaku_source_record(path)
     local dir = get_parent_directory(path)
     local filename = mp.get_property('filename/no-ext')
     local video = mp.get_property_native("current-tracks/video")
@@ -841,13 +708,15 @@ mp.register_event("file-loaded", function()
     local dir = get_parent_directory(path)
     local filename = mp.get_property('filename/no-ext')
     local video = mp.get_property_native("current-tracks/video")
-    local fps = mp.get_property_number("container-fps", 0)
     local duration = mp.get_property_number("duration", 0)
-    if not video or video["image"] or video["albumart"] or fps < 23 or duration < 60 then
+
+    -- 先读取历史源，确保不满足自动加载条件时仍可手动使用。
+    read_danmaku_source_record(path)
+
+    -- 网络流在 file-loaded 时的 container-fps 可能尚未就绪。
+    if not video or video["image"] or video["albumart"] or duration < 60 then
         return
     end
-
-    read_danmaku_source_record(path)
 
     if not get_danmaku_visibility() then
         return
@@ -890,6 +759,7 @@ mp.add_key_binding(options.show_danmaku_keyboard_key, "show_danmaku_keyboard", f
     mp.commandv("script-message", "show_danmaku_keyboard")
 end)
 
+-------------- 事件注册 --------------
 mp.register_script_message("danmaku-delay", function(...)
     local commands = {...}
     local delay_str, time_str = commands[1], commands[2]
@@ -928,6 +798,14 @@ mp.register_script_message("show_danmaku_keyboard", function()
     end
 end)
 
+mp.register_script_message("auto_load_fallback", function()
+    if not FALLBACK_TRIGGER and options.auto_fallback_search and COMMENTS == nil then
+        FALLBACK_TRIGGER = true
+        msg.info("自动加载弹幕失败，自动弹出搜索框")
+        mp.commandv("script-message", "open_search_danmaku_menu")
+    end
+end)
+
 mp.register_script_message("check-update", check_for_update)
 mp.register_script_message("clear-source", clear_source)
 mp.register_script_message("immediately_save_danmaku", save_danmaku)
@@ -935,3 +813,4 @@ mp.register_script_message("open_source_delay_menu", open_delay_menu)
 mp.register_script_message("open_search_danmaku_menu", open_input_menu)
 mp.register_script_message("open_add_source_menu", open_add_menu)
 mp.register_script_message("open_add_total_menu", open_add_total_menu)
+mp.register_script_message("show_danmaku_count", show_loaded)

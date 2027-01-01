@@ -69,8 +69,8 @@ local utils = require 'mp.utils'
 
 local categories = {
     prologue = "^[Pp]rologue/^[Ii]ntro",
-    opening = "^OP/ OP$/^[Oo]pening/[Oo]pening$",
-    ending = "^ED/ ED$/^[Ee]nding/[Ee]nding$",
+    opening = "^OP/ OP$/^[Oo]pening/[Oo]pening$/^Intro%s*Start/オープニング$/^片头$/片头开始$",
+    ending = "^ED/ ED$/^[Ee]nding/[Ee]nding$/エンディング$",
     credits = "^[Cc]redits/[Cc]redits$",
     preview = "[Pp]review$"
 }
@@ -823,7 +823,7 @@ local function chapterskip(_, current)
         if name then
             categories[name:lower()] = patterns
         elseif not parsed[category] then
-            mp.msg.warn("Improper category definition: " .. category)
+            msg.warn("Improper category definition: " .. category)
         end
         parsed[category] = true
     end
@@ -985,13 +985,155 @@ local function check_skip()
             end
         end
     end
-    if skip then
-        if mp.get_property_native("playlist-count") == mp.get_property_native("playlist-pos-1") then
-            return mp.set_property("time-pos", mp.get_property_native("duration"))
+end
+
+local function toggle_markskip()
+    local pos, err = mp.get_property_number("time-pos")
+    if not pos then
+        show_message(texts.failed_timestamp, 2)
+        msg.error("Failed to get timestamp: " .. err)
+        return
+    end
+    if mark_pos then
+        local shift, endpos = mark_pos, pos
+        if shift > endpos then
+            shift, endpos = endpos, shift
+        elseif shift == endpos then
+            show_message(texts.mark_fragment_empty, 2)
+            return
         end
-        mp.commandv("playlist-next")
+        mark_pos = nil
+        state.ended = endpos
+        info(string.format(texts.mark_fragment, timestamp(shift), timestamp(endpos)))
+        cache_skip()
+    else
+        mark_pos = pos
+        state.start = pos
+        info(string.format(texts.mark_start_pos, timestamp(pos)))
     end
 end
+
+local function switch_chapterskip()
+    if o.mode == "none" then
+        o.mode = "auto"
+    elseif o.mode == "auto" then
+        o.mode = "manual"
+    else
+        o.mode = "none"
+    end
+
+    info(texts.chapter_mode .. o.mode)
+end
+
+local function restoreProp(pause)
+    if not pause then pause = pause_state end
+    local fullscreen = mp.get_property("fullscreen")
+
+    mp.set_property("vid", vid_state)
+    if not fullscreen then
+        mp.set_property("geometry", geometry_state)
+    end
+    mp.set_property_bool("mute", mute_state)
+    mp.set_property("speed", speed_state)
+    mp.unobserve_property(foundSilence)
+    mp.command("no-osd af remove @skiptosilence")
+    mp.set_property_bool("pause", pause)
+    mp.set_property("sub-visibility", sub_state)
+    mp.set_property("secondary-sub-visibility", secondary_sub_state)
+    if timer then timer:kill() end
+    skip_flag = false
+end
+
+local function handleMinMaxDuration(timepos)
+    if not skip_flag then return end
+    if not timepos then timepos = mp.get_property_number("time-pos") end
+
+    skip_duration = timepos - initial_skip_time
+    if o.min_skip_duration > 0 and skip_duration <= o.min_skip_duration then
+        restoreProp()
+        info(texts.skip_cancel_min)
+        return true
+    end
+    if o.max_skip_duration > 0 and skip_duration >= o.max_skip_duration then
+        restoreProp()
+        info(texts.skip_cancel_max)
+        return true
+    end
+    return false
+end
+
+local function skippedMessage()
+    state.ended = mp.get_property_native("time-pos")
+    cache_skip()
+    info(string.format(texts.skipped_to_silence, mp.get_property_osd("time-pos")))
+end
+
+function foundSilence(name, value)
+    if value == "{}" or value == nil then
+        return
+    end
+
+    timecode = tonumber(string.match(value, "%d+%.?%d+"))
+    if timecode == nil or timecode < initial_skip_time + o.ignore_silence_duration then
+        return
+    end
+
+    if handleMinMaxDuration(timecode) then return end
+
+    restoreProp()
+
+    mp.add_timeout(0.05, skippedMessage)
+    skip_flag = false
+end
+
+local function doSkip()
+    state.start = mp.get_property_native("time-pos") or 0
+    local audio = mp.get_property_number("aid") or 0
+    if audio == 0 then
+        info(texts.no_audio)
+        return
+    end
+    if skip_flag then return end
+    initial_skip_time = state.start
+    if math.floor(initial_skip_time) == math.floor(mp.get_property_native('duration') or 0) then return end
+
+    local width = mp.get_property_native("osd-width")
+    local height = mp.get_property_native("osd-height")
+    local fullscreen = mp.get_property_native("fullscreen")
+    geometry_state = mp.get_property("geometry")
+    if not fullscreen then
+        mp.set_property_native("geometry", ("%dx%d"):format(width, height))
+    end
+
+    mp.command(
+        "no-osd af add @skiptosilence:lavfi=[silencedetect=noise=" ..
+        o.silence_audio_level .. "dB:d=" .. o.silence_duration .. "]"
+    )
+
+    mp.observe_property("af-metadata/skiptosilence", "string", foundSilence)
+
+    sub_state = mp.get_property("sub-visibility")
+    mp.set_property("sub-visibility", "no")
+    secondary_sub_state = mp.get_property("secondary-sub-visibility")
+    mp.set_property("secondary-sub-visibility", "no")
+    vid_state = mp.get_property("vid")
+    mp.set_property("vid", "no")
+    mute_state = mp.get_property_native("mute")
+    if o.force_mute_on_skip then
+        mp.set_property_bool("mute", true)
+    end
+    pause_state = mp.get_property_native("pause")
+    mp.set_property_bool("pause", false)
+    speed_state = mp.get_property_native("speed")
+    mp.set_property("speed", 100)
+    skip_flag = true
+
+    timer = mp.add_periodic_timer(0.5, function()
+        local video_time = (mp.get_property_native("time-pos") or 0)
+        handleMinMaxDuration(video_time)
+    end)
+end
+
 
 mp.observe_property("chapter", "number", chapterskip)
 mp.register_event("file-loaded", check_skip)
